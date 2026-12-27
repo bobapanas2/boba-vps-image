@@ -30,6 +30,11 @@ RUN printf '%s\n' \
       'ClientAliveCountMax 3' \
       'X11Forwarding no' \
       'AllowTcpForwarding yes' \
+      'AllowAgentForwarding no' \
+      'PermitTunnel no' \
+      'GatewayPorts no' \
+      'MaxStartups 3:10:10' \
+      'MaxSessions 5' \
       > /etc/ssh/sshd_config.d/boba.conf
 
 COPY entrypoint.sh /entrypoint.sh
@@ -37,3 +42,5 @@ RUN chmod +x /entrypoint.sh
 
 EXPOSE 22
 ENTRYPOINT ["/entrypoint.sh"]
+
+LABEL org.opencontainers.image.source="https://github.com/bobapanas2/boba-vps-image"
