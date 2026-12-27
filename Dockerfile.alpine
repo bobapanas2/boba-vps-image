@@ -1,0 +1,31 @@
+# Image Alpine + SSH milik sendiri untuk Boba VPS (paling ringan).
+# Password TIDAK ada di image; diisi lewat env var SSH_PASSWORD saat
+# container start (lihat entrypoint-alpine.sh).
+FROM alpine:3.20
+
+RUN apk add --no-cache openssh-server shadow ca-certificates curl wget git nano htop \
+      iproute2 iputils bind-tools unzip zip tmux tzdata \
+ && mkdir -p /var/run/sshd /root/.ssh /etc/ssh/sshd_config.d \
+ && chmod 700 /root/.ssh \
+ && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
+ && grep -q '^Include /etc/ssh/sshd_config.d' /etc/ssh/sshd_config || printf 'Include /etc/ssh/sshd_config.d/*.conf\n' >> /etc/ssh/sshd_config
+
+RUN printf '%s\n' \
+      'Port 22' \
+      'PermitRootLogin yes' \
+      'PasswordAuthentication yes' \
+      'PubkeyAuthentication yes' \
+      'ChallengeResponseAuthentication no' \
+      'MaxAuthTries 3' \
+      'LoginGraceTime 30' \
+      'ClientAliveInterval 60' \
+      'ClientAliveCountMax 3' \
+      'X11Forwarding no' \
+      'AllowTcpForwarding yes' \
+      > /etc/ssh/sshd_config.d/boba.conf
+
+COPY entrypoint-alpine.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+EXPOSE 22
+ENTRYPOINT ["/entrypoint.sh"]
