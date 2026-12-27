@@ -1,0 +1,170 @@
+name: Build dan Push Image Boba VPS ke GHCR
+
+# Image publik per OS supaya akun Railway pengguna bot tidak perlu
+# menghubungkan GitHub (repo source ditolak Railway tanpa itu).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Satu build per ref pada satu waktu; build baru tidak membatalkan
+# push yang sedang berjalan (tag tidak setengah jadi).
+concurrency:
+  group: ghcr-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu2404
+            dockerfile: Dockerfile.ubuntu2404
+          - os: ubuntu2204
+            dockerfile: Dockerfile.ubuntu2204
+          - os: debian12
+            dockerfile: Dockerfile.debian12
+          - os: alpine
+            dockerfile: Dockerfile.alpine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Smoke test sintaks entrypoint
+        run: |
+          sh -n entrypoint.sh
+          sh -n entrypoint-alpine.sh
+      - name: Build lokal untuk smoke test sshd
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          load: true
+          tags: boba-vps-smoke:${{ matrix.os }}
+      - name: Smoke test sshd -t di dalam image
+        run: |
+          docker run --rm --entrypoint sh boba-vps-smoke:${{ matrix.os }} -c '
+            mkdir -p /var/run/sshd &&
+            ssh-keygen -A >/dev/null 2>&1 &&
+            /usr/sbin/sshd -t &&
+            sh -n /entrypoint.sh &&
+            echo smoke-ok'
+      - name: Login GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Matrix HANYA push tag immutable per-SHA. Tag bergerak
+      # (per-OS + latest) dipasang job publish sesudah SEMUA matrix
+      # sukses (needs: build): satu OS gagal tidak mengupdate
+      # sebagian tag yang dipakai bot.
+      - name: Build dan push ${{ matrix.os }} (tag SHA saja)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: |
+            ghcr.io/bobapanas2/boba-vps-image:${{ matrix.os }}-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/bobapanas2/boba-vps-image
+            org.opencontainers.image.description=Image VPS Ubuntu/Debian/Alpine + SSH untuk bot Boba VPS
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  # Publikasi + verifikasi SEKALI, sesudah SEMUA job matrix build
+  # selesai (needs: build). Di dalam job matrix, job yang selesai
+  # duluan bisa mempublikasikan/memverifikasi sebelum package dan
+  # tag OS lain ada, sehingga verifikasi balapan dan gagal palsu.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - name: Login GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Tag bergerak hanya dari main: workflow_dispatch branch lain
+      # hanya menerbitkan tag SHA-nya, tidak menimpa latest/tag OS
+      # yang dipakai bot.
+      - name: Pasang tag per-OS + latest (hanya main, semua build sukses)
+        if: github.ref == 'refs/heads/main'
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          for os in ubuntu2404 ubuntu2204 debian12 alpine; do
+            docker buildx imagetools create \
+              -t "ghcr.io/bobapanas2/boba-vps-image:${os}" \
+              "ghcr.io/bobapanas2/boba-vps-image:${os}-${SHA}"
+          done
+          docker buildx imagetools create \
+            -t "ghcr.io/bobapanas2/boba-vps-image:latest" \
+            "ghcr.io/bobapanas2/boba-vps-image:ubuntu2404-${SHA}"
+      - name: Jadikan package publik
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if gh api --method PATCH \
+                -H "Accept: application/vnd.github+json" \
+                /user/packages/container/boba-vps-image \
+                -f visibility=public; then
+              echo "Package boba-vps-image publik."
+              exit 0
+            fi
+            echo "Mengubah visibilitas gagal (percobaan ${attempt}/5), tunggu..."
+            sleep 10
+          done
+          echo "::warning::Gagal mengubah visibilitas otomatis; verifikasi anonim semua tag di bawah yang menentukan (gagal keras bila masih private)."
+      - name: Verifikasi manifest semua tag bisa ditarik anonim (publik)
+        env:
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+        run: |
+          set -eu
+          if [ "${REF}" = "refs/heads/main" ]; then
+            TAGS="ubuntu2404 ubuntu2204 debian12 alpine latest ubuntu2404-${SHA} ubuntu2204-${SHA} debian12-${SHA} alpine-${SHA}"
+          else
+            # Dispatch non-main tidak memasang tag bergerak; yang
+            # diverifikasi hanya tag SHA run ini.
+            TAGS="ubuntu2404-${SHA} ubuntu2204-${SHA} debian12-${SHA} alpine-${SHA}"
+          fi
+          missing=" ${TAGS}"
+          for attempt in $(seq 1 12); do
+            # Token anonim GHCR segar tiap percobaan: package
+            # private menolak di sini.
+            TOKEN="$(curl -fsSL 'https://ghcr.io/token?service=ghcr.io&scope=repository:bobapanas2/boba-vps-image:pull' | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')" || TOKEN=""
+            missing=""
+            if [ -n "${TOKEN}" ]; then
+              for tag in ${TAGS}; do
+                if ! curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
+                    -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+                    "https://ghcr.io/v2/bobapanas2/boba-vps-image/manifests/${tag}" \
+                    -o /dev/null; then
+                  missing="${missing} ${tag}"
+                fi
+              done
+            else
+              missing=" ${TAGS}"
+            fi
+            if [ -z "${missing}" ]; then
+              echo "Semua tag (${TAGS}) bisa ditarik anonim: package publik."
+              exit 0
+            fi
+            echo "Manifest belum bisa ditarik anonim:${missing} (percobaan ${attempt}/12), tunggu..."
+            sleep 15
+          done
+          echo "::error::Tag berikut tidak bisa ditarik anonim sesudah semua build selesai:${missing}. Package kemungkinan masih private; set boba-vps-image menjadi Public di GitHub Packages settings lalu jalankan ulang workflow."
+          exit 1
