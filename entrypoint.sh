@@ -90,24 +90,20 @@ if [ -z "${SSH_PASSWORD:-}" ]; then
   exit 1
 fi
 
-# Password wajib satu baris tanpa titik dua (format chpasswd).
-case "$SSH_PASSWORD" in
-  *:*)
-    echo "SSH_PASSWORD tidak sah (tanpa titik dua); container berhenti." >&2
-    exit 1
-    ;;
-esac
+# Password pilihan pengguna bebas: cukup tidak kosong dan satu
+# baris. Titik dua/spasi/pendek diterima (chpasswd memisah hanya
+# titik dua pertama sesudah nama user).
 if printf '%s' "$SSH_PASSWORD" | grep -q '[[:cntrl:]]'; then
   echo "SSH_PASSWORD harus satu baris; container berhenti." >&2
   exit 1
 fi
-if [ "${#SSH_PASSWORD}" -lt 8 ]; then
-  echo "SSH_PASSWORD terlalu pendek; container berhenti demi keamanan." >&2
-  exit 1
-fi
 
 # printf %s: backslash/simbol di password tidak ditafsirkan shell.
-printf 'root:%s\n' "$SSH_PASSWORD" | chpasswd
+# -c SHA512 melewati pemeriksaan kualitas PAM supaya password
+# lemah pilihan pengguna tetap terpasang; fallback chpasswd biasa
+# bila opsi itu tidak didukung.
+printf 'root:%s\n' "$SSH_PASSWORD" | chpasswd -c SHA512 2>/dev/null \
+  || printf 'root:%s\n' "$SSH_PASSWORD" | chpasswd
 
 # Zona waktu sesi SSH mengikuti env TZ (bot mengisi Asia/Jakarta):
 # /etc/localtime + SetEnv untuk sesi SSH berikutnya.
